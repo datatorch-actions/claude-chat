@@ -1,12 +1,18 @@
 name: Claude Chat
 author: DataTorch
 description: >-
-  One turn of a chat thread with a headless Claude Code agent on the
-  runner. A thread is one Claude Code session: the first turn starts it
+  One turn of a chat thread with a headless agent on the runner. The
+  harness input says which program conducts it: Claude Code (the
+  default) or Codex, for an operator whose subscription is ChatGPT's.
+  A thread is one session of that harness: the first turn starts it
   and returns its session_id, later turns pass that id back to resume
   it with full memory (when a resumed session has filled its context
   window, the turn starts a fresh session for the thread and says so;
-  since v6). Resuming sends the whole session again on every step, so
+  since v6). A session belongs to the harness that started it and to
+  the runner it lives on: when the id passed in is another harness's,
+  or its session is not on this runner, the turn starts a fresh
+  session with the last messages of the chat thread as its recap
+  instead of failing. Resuming sends the whole session again on every step, so
   since v8 a pipeline can set limits (max_session_tokens,
   max_cold_session_tokens) past which the turn starts a fresh session
   instead, with the last messages of the chat thread as its recap; the
@@ -22,12 +28,22 @@ description: >-
   name. Two turns of one agent may overlap (a chat reply during a work
   turn) and share that folder: since v7 the later one keeps the other's
   unsaved files, and each saves against the project's current copy, so
-  neither loses a memory or an index line. Tools are limited to the project's DataTorch MCP server
-  (pipelines as tools), Read (working directory only), Write and Edit
-  (the memory folder only), WebFetch and WebSearch; no shell. Every
-  turn's transcript is uploaded to the project under chat/<thread_id>/.
-  Requires the claude CLI on the runner (PATH or ~/.local/bin),
-  authenticated with CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY, and
+  neither loses a memory or an index line. Under either harness the
+  agent may read its working directory, write the memory folder only,
+  call the project's DataTorch MCP server (pipelines as tools) as
+  itself, and look things up on the web; it sees none of the runner's
+  credentials. Claude Code enforces this with a tool list (Read, Write
+  and Edit, WebFetch, WebSearch; no shell). Codex has a shell, confined
+  by its OS sandbox (no network, no reads outside the working
+  directory, writes only in the memory folder), and the turn is not
+  run on a runner where that sandbox does not hold. Every turn's
+  transcript is uploaded to the project under chat/<thread_id>/.
+  Requires the harness's CLI on the runner: claude (PATH or
+  ~/.local/bin), authenticated with CLAUDE_CODE_OAUTH_TOKEN or
+  ANTHROPIC_API_KEY; or codex (PATH), logged in once with `codex
+  login` (give the runner its own CODEX_HOME so a person's own Codex
+  instructions and skills stay out of the agent's turn; a
+  subscription's allowance is shared with that person's own use). And
   a DataTorch API key (DATATORCH_API_KEY, or the runner machine's
   stored `datatorch login`).
 inputs:
@@ -35,6 +51,13 @@ inputs:
     type: string
     description: The user's message for this turn.
     required: true
+  harness:
+    type: string
+    description: >-
+      The program that conducts the turn: claude-code (the default) or
+      codex. Changing it on a thread that already has a session starts
+      a fresh session with the thread's recap.
+    default: claude-code
   session_id:
     type: string
     description: The session_id output of the thread's previous turn. Empty starts a new thread.
@@ -70,11 +93,19 @@ inputs:
     default: DATATORCH_AGENT_KEY
   model:
     type: string
-    description: Claude model for the session (e.g. claude-sonnet-5-5). Empty also means claude-opus-5-5.
-    default: claude-opus-5-5
+    description: >-
+      Model for the session, in the harness's own names (e.g.
+      claude-sonnet-5-5, gpt-6.1-terra). Empty (the default) means the
+      harness's pinned model: claude-opus-5-5 for claude-code,
+      gpt-6.1-terra for codex.
+    default: ""
+  reasoning_effort:
+    type: string
+    description: Codex only. Reasoning effort for the model (e.g. low, medium, high). Empty uses the model's own default.
+    default: ""
   max_turns:
     type: integer
-    description: Maximum agent turns within this message; 0 means no explicit cap.
+    description: Maximum agent turns within this message; 0 means no explicit cap. Claude Code only (Codex has no such limit).
     default: 30
   max_session_tokens:
     type: integer
@@ -101,7 +132,10 @@ outputs:
     description: The agent's reply to the message.
   session_id:
     type: string
-    description: Pass this back as session_id on the next turn of the thread.
+    description: >-
+      Pass this back as session_id on the next turn of the thread. A
+      Claude Code session is its bare id; any other harness's is
+      <harness>:<id>.
   transcript_path:
     type: string
     description: Project path of this turn's uploaded transcript (empty if the upload failed).
@@ -110,11 +144,15 @@ outputs:
     description: What the turn changed in the memory notebook, e.g. "2 written, 1 deleted" (empty when nothing changed or the agent has no notebook).
 env:
   CLAUDE_CODE_OAUTH_TOKEN:
-    description: Claude subscription token from `claude setup-token`. One of this or ANTHROPIC_API_KEY.
+    description: Claude subscription token from `claude setup-token`. One of this or ANTHROPIC_API_KEY (harness claude-code).
   ANTHROPIC_API_KEY:
     description: Alternative to CLAUDE_CODE_OAUTH_TOKEN for API-billed operators.
+  CODEX_HOME:
+    description: Harness codex. The Codex home that holds the login (`codex login`); default ~/.codex. A runner meant for agents should have its own.
+  CODEX_API_KEY:
+    description: Harness codex. Alternative to a ChatGPT subscription login for API-billed operators.
   DATATORCH_API_KEY:
-    description: User API key for syncing context/, uploading transcripts and (when no agent key is set) the MCP server. Falls back to the runner machine's stored `datatorch login`. Never passed to the Claude process, which sees only its own login.
+    description: User API key for syncing context/, uploading transcripts and (when no agent key is set) the MCP server. Falls back to the runner machine's stored `datatorch login`. Never passed to the harness process, which sees only its own login.
   DATATORCH_AGENT_KEY:
     description: Optional project agent key. When set, the MCP server is called as that agent (its role's permissions) instead of as the API key's user, and memory writes carry the agent's name (its role needs FILE_CREATE and FILE_UPDATE; deletions of its own memory files use the user key). A runner serving several agents holds one variable per agent and each pipeline names its own with agent_key_env.
   DATATORCH_API_URL:

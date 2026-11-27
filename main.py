@@ -1,23 +1,30 @@
-"""claude-chat action.
+"""agent-chat action (published as claude-chat).
 
-One turn of a chat thread with a headless Claude Code agent (`claude -p`).
-A thread is one Claude Code session: the first turn starts it under a
-fresh session id, later turns `--resume` it, so the agent keeps the
-whole conversation. Every turn:
+One turn of a chat thread with a headless agent on the runner. The
+`harness` input says which program conducts the conversation: Claude Code
+(`claude -p`, the default) or Codex (`codex exec`). A thread is one
+session of that harness: the first turn starts it, later turns resume it,
+so the agent keeps the whole conversation. Every turn:
 
 1. syncs the project's context/ folder (default storage) into a
-   per-project working directory and regenerates its CLAUDE.md, which
-   imports the context files the way model steps prepend them;
+   per-project working directory and builds the agent's instructions,
+   which pull the context files in the way model steps prepend them;
 2. mirrors the agent's memory notebook (a folder of the project, index
-   plus one file per fact) next to context/ and imports its index;
-3. runs claude with Read (working directory), Write and Edit (the memory
-   folder only), WebFetch, WebSearch and the project's DataTorch MCP
-   server; no shell, no other file writes;
+   plus one file per fact) next to context/ and pulls its index in;
+3. hands the turn to the harness (harness_claude.py, harness_codex.py),
+   which may let the agent read the working directory, write the memory
+   folder only, and call the project's DataTorch MCP server, and gives it
+   none of the runner's credentials;
 4. streams the agent's text and tool calls into the step log;
-5. uploads this turn's slice of the session transcript to the project
-   under chat/<thread_id>/ so the record lives in DataTorch, and writes
-   the notebook's changes back to the project as the agent (MCP
-   write_file, so every memory is a file version with the agent's name).
+5. uploads this turn's part of the session record to the project under
+   chat/<thread_id>/ so the record lives in DataTorch, and writes the
+   notebook's changes back to the project as the agent (MCP write_file,
+   so every memory is a file version with the agent's name).
+
+A session belongs to the harness that started it and to the runner
+machine it lives on. When the thread's session is another harness's, or
+is not on this runner, the turn starts a fresh session with the thread's
+last messages as its recap instead of failing.
 
 Uses only the Python standard library (plus the runner's own `datatorch`
 package, when present, for the stored login). Inputs arrive as a single
@@ -26,14 +33,10 @@ stdout lines.
 """
 
 import atexit
-import calendar
-import glob
 import hashlib
 import json
 import re
 import os
-import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -42,28 +45,42 @@ import urllib.parse
 import urllib.request
 import uuid
 from contextlib import contextmanager
+from dataclasses import replace
+
+import harness_claude
+import harness_codex
+from shared import (
+    MCP_SERVER,
+    MEMORY_INDEX,
+    MEMORY_LOCAL_DIR,
+    Turn,
+    elapsed_ms,
+    fail,
+    log,
+    output,
+    usage_line,
+)
 
 try:
     import fcntl
 except ImportError:  # Windows has no advisory file locks; turns there run unguarded.
     fcntl = None
 
+# The programs that can conduct a turn. A session id a turn reports is
+# `<harness>:<id>` for every harness but the first, whose ids stay bare:
+# threads started before there was a choice hold bare Claude Code ids.
+HARNESSES = {harness_claude.NAME: harness_claude, harness_codex.NAME: harness_codex}
+DEFAULT_HARNESS = harness_claude.NAME
+
 CONTEXT_FOLDER = "context/"
 CONTEXT_TEXT_EXTENSIONS = {"md", "markdown", "txt", "yaml", "yml", "json"}
 # Same budget model steps use for the prepended context (projectContext.ts).
 CONTEXT_IMPORT_MAX_KB = 64
 CONTEXT_FILES_MAX = 100
-MCP_SERVER = "datatorch"
 DEFAULT_STORAGE_LINK_NAME = "DataTorch Storage"
-BUILTIN_TOOLS = "Read,WebFetch,WebSearch"
-# The memory notebook: a folder of the project mirrored to <workdir>/memory,
-# the only place the agent may write. Its index is imported like context/.
-MEMORY_LOCAL_DIR = "memory"
-MEMORY_INDEX = "MEMORY.md"
 MEMORY_FILES_MAX = 300
 MEMORY_INDEX_IMPORT_MAX_KB = 24
 MEMORY_FILE_MAX_BYTES = 128 * 1024
-MEMORY_TOOLS = "Read,Write,Edit,WebFetch,WebSearch"
 # Every turn of one agent runs in the same working directory, so two can be
 # in flight at once: a chat reply while a work turn runs. Each registers
 # itself under TURNS_DIR for as long as it runs, and takes MEMORY_LOCK for
@@ -74,8 +91,6 @@ TURNS_DIR = ".turns"
 TURN_STALE_SECONDS = 3 * 3600
 MEMORY_LOCK = ".memory.lock"
 INDEX_LINK = re.compile(r"\]\(([^)\s]+)\)")
-# Pinned rather than the CLI default, which differs per runner machine.
-DEFAULT_MODEL = "claude-opus-5-5"
 # Every step of a turn sends the whole session again. Claude Code keeps it
 # in the prompt cache for an hour after its last use, where a re-read costs
 # about a tenth of the price; past that the whole session is written to the
@@ -90,37 +105,6 @@ RECAP_MESSAGES = 40
 RECAP_MESSAGE_CHARS = 6000
 RECAP_CHARS = 60000
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
-
-
-def log(message: str):
-    # The runner parses any stdout line holding two "::" as an output
-    # (`::name::<json>`), so agent text such as "a::b::c" would break the
-    # step. Defuse the separator in everything that is not an output.
-    # flush: a piped stdout is block-buffered, which would hold every log
-    # line until the action exits.
-    print(str(message).replace("::", ": :"), flush=True)
-
-
-def output(name: str, value):
-    print(f"::{name}::{json.dumps(value)}", flush=True)
-
-
-def fail(message: str):
-    print(message, file=sys.stderr, flush=True)
-    sys.exit(1)
-
-
-def find_claude() -> str:
-    found = shutil.which("claude")
-    if found:
-        return found
-    fallback = os.path.expanduser("~/.local/bin/claude")
-    if os.path.exists(fallback):
-        return fallback
-    fail(
-        "claude CLI not found on PATH or in ~/.local/bin. "
-        "Install it on the runner: curl -fsSL https://claude.ai/install.sh | bash"
-    )
 
 
 def app_dir() -> str:
@@ -736,23 +720,8 @@ def local_context(workdir: str) -> list:
     return found
 
 
-def memory_bullet(prefix) -> str:
-    """The write rule in the 'How you work here' list."""
-    if prefix is None:
-        return (
-            "- You cannot run shell commands or write files. If something in context/ "
-            "is wrong or stale, say exactly what should change and why."
-        )
-    return (
-        f"- You cannot run shell commands. The only place you may write is `{MEMORY_LOCAL_DIR}/`, "
-        "your memory notebook (see Memory below). If something in context/ is wrong or stale, say "
-        "exactly what should change and why; a decision on it goes through the project's "
-        "context-edit door, never into memory."
-    )
-
-
-def memory_lines(prefix, memory: list) -> list:
-    """The CLAUDE.md section that gives the agent its notebook."""
+def memory_lines(harness, workdir: str, prefix, memory: list) -> list:
+    """The section of the instructions that gives the agent its notebook."""
     index = next((m for m in memory if m["rel"] == MEMORY_INDEX), None)
     others = [m["rel"] for m in memory if m["rel"] != MEMORY_INDEX]
     lines = [
@@ -785,7 +754,7 @@ def memory_lines(prefix, memory: list) -> list:
         "",
         "Save as you go, without asking: when the person corrects you, tells you how "
         "they want something done, or when the state of a piece of work changes and "
-        "the next thread would need it. Write the file with Write, then add its line "
+        f"the next thread would need it. {harness.WORDS['write_file']}, then add its line "
         "to the index. Before saving, Read the index for a file that already covers "
         "it and update that one instead; delete a memory that turns out wrong (the "
         "file and its line). Read a memory file when its index line says it is "
@@ -804,7 +773,7 @@ def memory_lines(prefix, memory: list) -> list:
         "",
     ]
     if index:
-        lines += [f"@{MEMORY_LOCAL_DIR}/{MEMORY_INDEX}"]
+        lines += harness.include(workdir, f"{MEMORY_LOCAL_DIR}/{MEMORY_INDEX}")
         if others:
             lines += ["", f"Memory files on disk: {', '.join(sorted(others))}."]
     else:
@@ -815,9 +784,12 @@ def memory_lines(prefix, memory: list) -> list:
     return lines
 
 
-def write_claude_md(
-    workdir: str, ref: str, project: dict, synced: list, mcp_as: str, system: str, memory_prefix_value=None, memory=None
+def build_instructions(
+    harness, workdir: str, ref: str, project: dict, synced: list, mcp_as: str, system: str, memory_prefix_value=None, memory=None
 ):
+    """The agent's standing instructions for this turn, in the harness's
+    own words for its tools (harness.WORDS) and its own way of pulling a
+    file in (harness.include). Returns (text, imported, listed)."""
     imported, listed, budget = [], [], CONTEXT_IMPORT_MAX_KB * 1024
     for s in synced:
         if s["bytes"] <= budget:
@@ -845,8 +817,8 @@ def write_claude_md(
         "pipeline, `get_run` and `get_run_logs` follow it, `whoami` says which "
         f"principal you are ({mcp_as}). Runs can take minutes; report the run id "
         "and its status rather than waiting indefinitely.",
-        "- Read works inside this directory only. WebFetch and WebSearch reach the web.",
-        memory_bullet(memory_prefix_value),
+        harness.WORDS["reach"],
+        harness.WORDS["no_notebook" if memory_prefix_value is None else "notebook"],
         "- Sending a message to a person, publishing anything, and spending money "
         "need the person's explicit yes in this thread first. Running a pipeline "
         "that does one of those counts: name the pipeline and what it will do, "
@@ -858,12 +830,13 @@ def write_claude_md(
         "- Reply plainly and briefly. Lead with the answer.",
     ]
     if memory_prefix_value is not None:
-        lines += ["", *memory_lines(memory_prefix_value, memory or [])]
+        lines += ["", *memory_lines(harness, workdir, memory_prefix_value, memory or [])]
     if system.strip():
         lines += ["", "## Additional instructions", "", system.strip()]
     if imported or listed:
         lines += ["", "## Project context", ""]
-        lines += [f"@context/{rel}" for rel in imported]
+        for rel in imported:
+            lines += harness.include(workdir, f"context/{rel}")
         if listed:
             lines += [
                 "",
@@ -873,81 +846,7 @@ def write_claude_md(
     else:
         lines += ["", "## Project context", "", "The project has no context/ files yet."]
 
-    with open(os.path.join(workdir, "CLAUDE.md"), "w") as f:
-        f.write("\n".join(lines) + "\n")
-    return imported, listed
-
-
-def claude_config_dir() -> str:
-    return os.getenv("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
-
-
-def read_result(result_event, stderr_tail):
-    """The reply text and whether the agent ended in error; fails the step
-    when claude produced no result event at all."""
-    if result_event is None:
-        log("No result event from claude CLI.")
-        fail(stderr_tail or "claude exited without output.")
-    reply = result_event.get("result") or ""
-    is_error = bool(result_event.get("is_error")) or (
-        result_event.get("subtype") not in (None, "success")
-    )
-    return reply, is_error
-
-
-def context_overflow(reply: str, stderr_tail: str) -> bool:
-    """True when the model refused because the resumed session no longer
-    fits its context window (Claude Code reports it as the result text)."""
-    text = f"{reply}\n{stderr_tail or ''}".lower()
-    return "prompt is too long" in text or ("context window" in text and "exceed" in text)
-
-
-def find_transcript(session_id: str):
-    matches = glob.glob(
-        os.path.join(claude_config_dir(), "projects", "*", f"{session_id}.jsonl")
-    )
-    return max(matches, key=os.path.getmtime) if matches else None
-
-
-def session_state(path, now: float = None):
-    """How large a session is and how long it has sat: (tokens, minutes).
-    Tokens are what its last step sent to the model (fresh, cache-read and
-    cache-written input together), which is what resuming it sends again.
-    (0, 0) when the transcript holds no step to read."""
-    tokens, stamp = 0, None
-    try:
-        with open(path, "rb") as f:
-            for line in f:
-                if b'"usage"' not in line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                if event.get("type") != "assistant" or event.get("isSidechain"):
-                    continue
-                usage = (event.get("message") or {}).get("usage") or {}
-                size = (
-                    int(usage.get("input_tokens") or 0)
-                    + int(usage.get("cache_read_input_tokens") or 0)
-                    + int(usage.get("cache_creation_input_tokens") or 0)
-                )
-                if size:
-                    tokens, stamp = size, event.get("timestamp")
-        if not tokens:
-            return 0, 0.0
-        last = None
-        if stamp:
-            try:
-                last = calendar.timegm(time.strptime(str(stamp)[:19], "%Y-%m-%dT%H:%M:%S"))
-            except ValueError:
-                last = None
-        if last is None:
-            last = os.path.getmtime(path)
-        now = time.time() if now is None else now
-        return tokens, max(0.0, (now - last) / 60)
-    except OSError:
-        return 0, 0.0
+    return "\n".join(lines) + "\n", imported, listed
 
 
 def replace_reason(tokens: int, idle_minutes: float, max_tokens: int, max_cold_tokens: int) -> str:
@@ -1026,123 +925,50 @@ def fresh_message(reason: str, recap: list, message: str) -> str:
     return "\n".join([note, "", "Earlier in this thread:", *recap, "", "The new message:", message])
 
 
-def usage_line(usage: dict) -> str:
-    """Input tokens of a turn, split by what they cost: read from the
-    cache (cheap), written to it (dear), and neither."""
-    read = int(usage.get("cache_read_input_tokens") or 0)
-    written = int(usage.get("cache_creation_input_tokens") or 0)
-    plain = int(usage.get("input_tokens") or 0)
-    return (
-        f"{plain + read + written} in / {int(usage.get('output_tokens') or 0)} out tokens "
-        f"(input: {read} read from cache, {written} written to cache, {plain} uncached)"
-    )
-
-
-def count_lines(path) -> int:
-    if not path or not os.path.exists(path):
-        return 0
-    with open(path, "rb") as f:
-        return sum(1 for _ in f)
-
-
 def safe_segment(value: str) -> str:
     cleaned = "".join(c if c.isalnum() or c in "._-" else "-" for c in value)
     return cleaned.strip(".-")[:80] or "thread"
 
 
-def describe_tool(block: dict) -> str:
-    name = block.get("name", "?")
-    args = block.get("input") or {}
-    detail = (
-        args.get("description")
-        or args.get("file_path")
-        or args.get("url")
-        or args.get("query")
-        or (json.dumps(args)[:160] if args else "")
-    )
-    return f"[tool] {name} {str(detail)[:160]}".rstrip()
+def split_session(value: str):
+    """(harness name, the harness's own session id) of a session_id input.
+    A bare id is a Claude Code session: threads started before there was a
+    choice of harness hold those."""
+    value = (value or "").strip()
+    prefix, _, native = value.partition(":")
+    if native and prefix in HARNESSES:
+        return prefix, native.strip()
+    return DEFAULT_HARNESS, value
 
 
-# What the Claude process may inherit. It needs its own login and nothing
-# else: the DataTorch credentials belong to this script (context sync,
-# transcript upload) and to the MCP config file, never to the model's
-# environment, where a future tool could expose them.
-CHILD_ENV_KEEP = {"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"}
-CHILD_ENV_DROP_SUFFIXES = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_PASS")
+def public_session(harness, native: str) -> str:
+    """The session_id a turn reports: the next turn must be able to tell
+    whose session it is."""
+    return native if harness.NAME == DEFAULT_HARNESS else f"{harness.NAME}:{native}"
 
 
-def child_environment(parent: dict) -> dict:
-    """The parent's environment minus every secret Claude does not need."""
-    env = {}
-    for name, value in parent.items():
-        if name in CHILD_ENV_KEEP:
-            env[name] = value
-            continue
-        if name.startswith("DATATORCH_") and name != "DATATORCH_API_URL":
-            continue
-        if name.upper().endswith(CHILD_ENV_DROP_SUFFIXES):
-            continue
-        env[name] = value
-    return env
-
-
-def run_claude(cmd: list, message: str, workdir: str, env: dict):
-    """Run one turn, streaming events to the log. Returns (result, stderr)."""
-    result_event = None
-    first_assistant = True
-    launched = time.monotonic()
-    proc = subprocess.Popen(
-        cmd,
-        cwd=workdir,
-        env=env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    # The message goes in on stdin, never argv: no flag parsing of a
-    # message that starts with "-", no argv size limit.
-    proc.stdin.write(message)
-    proc.stdin.close()
-    for line in proc.stdout:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            log(line)
-            continue
-        etype = event.get("type")
-        if etype == "result":
-            result_event = event
-        elif etype == "system" and event.get("subtype") == "init":
-            servers = ", ".join(
-                f"{s.get('name')}={s.get('status')}" for s in event.get("mcp_servers") or []
-            )
-            tools = ", ".join(event.get("tools") or [])
-            log(f"[init] model {event.get('model')}; mcp {servers or 'none'}; tools {tools}")
-        elif etype == "assistant":
-            if first_assistant:
-                first_assistant = False
-                log(f"[startup] cli_to_first_assistant_ms={elapsed_ms(launched)} first_assistant_unix_ms={time.time_ns() // 1_000_000}")
-            for block in (event.get("message") or {}).get("content") or []:
-                if block.get("type") == "text" and block.get("text", "").strip():
-                    log(f"[agent] {block['text'].strip()[:400]}")
-                elif block.get("type") == "tool_use":
-                    log(describe_tool(block))
-        elif etype == "user":
-            for block in (event.get("message") or {}).get("content") or []:
-                if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error"):
-                    content = block.get("content")
-                    text = content if isinstance(content, str) else json.dumps(content)
-                    log(f"[tool error] {text[:300]}")
-    proc.wait()
-    return result_event, proc.stderr.read()[-2000:]
-
-
-def elapsed_ms(started: float) -> int:
-    return round((time.monotonic() - started) * 1000)
+def replaced_reason(harness, owner: str, resume_id: str, max_tokens: int, max_cold_tokens: int) -> str:
+    """Why the thread's session is not resumed by this turn, in words for
+    the log and the agent; empty when it is (or when there is none)."""
+    if not resume_id:
+        return ""
+    if owner != harness.NAME:
+        # A session is one harness's own: another cannot read it.
+        return f"this thread now runs on a different agent program ({harness.NAME} in place of {owner})"
+    path = harness.find_session(resume_id)
+    if not path:
+        return (
+            "it is not on this runner machine (the thread was started on another "
+            "machine, or its session was deleted)"
+        )
+    if max_tokens > 0 or max_cold_tokens > 0:
+        # See CACHE_MINUTES: a session too large to be worth resuming.
+        tokens, idle = harness.session_state(path)
+        reason = replace_reason(tokens, idle, max_tokens, max_cold_tokens)
+        if not reason:
+            log(f"[session] resuming {resume_id}: {tokens:,} tokens, idle {idle:.0f} min")
+        return reason
+    return ""
 
 
 def main():
@@ -1152,7 +978,11 @@ def main():
     message = inputs.get("message") or ""
     if not message.strip():
         fail("Input 'message' is required.")
-    resume_id = (inputs.get("session_id") or "").strip()
+    harness_name = (inputs.get("harness") or "").strip().lower() or DEFAULT_HARNESS
+    harness = HARNESSES.get(harness_name)
+    if not harness:
+        fail(f"Input 'harness' must be one of: {', '.join(HARNESSES)}.")
+    owner, resume_id = split_session(inputs.get("session_id"))
     ref = (inputs.get("project") or "").strip()
     dt = DataTorch()
     if not ref:
@@ -1163,40 +993,37 @@ def main():
         fail("Input 'project' must be <login>/<slug>.")
     login, slug = ref.split("/")
     system = inputs.get("system") or ""
-    model = (inputs.get("model") or "").strip() or DEFAULT_MODEL
+    model = (inputs.get("model") or "").strip() or harness.DEFAULT_MODEL
     max_turns = int(inputs.get("max_turns") or 0)
 
-    # A session too large to be worth resuming is replaced before the turn:
-    # see CACHE_MINUTES. Its thread keeps its name and its record.
+    # A session that cannot or should not be resumed is replaced before the
+    # turn. Its thread keeps its name and its record, and the fresh session
+    # starts with the thread's last messages.
     max_tokens = int(inputs.get("max_session_tokens") or 0)
     max_cold_tokens = int(inputs.get("max_cold_session_tokens") or 0)
     raw_thread = (inputs.get("thread_id") or "").strip()
-    replaced = ""
-    if resume_id and (max_tokens > 0 or max_cold_tokens > 0):
-        resume_path = find_transcript(resume_id)
-        if resume_path:
-            tokens, idle = session_state(resume_path)
-            replaced = replace_reason(tokens, idle, max_tokens, max_cold_tokens)
-            if replaced:
-                log(f"[session] {resume_id} is not resumed: {replaced}; starting a fresh session")
-                # A thread named after its first session keeps that name.
-                raw_thread = raw_thread or resume_id
-                resume_id = ""
-            else:
-                log(f"[session] resuming {resume_id}: {tokens:,} tokens, idle {idle:.0f} min")
+    replaced = replaced_reason(harness, owner, resume_id, max_tokens, max_cold_tokens)
+    if replaced:
+        log(f"[session] {resume_id} is not resumed: {replaced}; starting a fresh session")
+        # A thread named after its first session keeps that name.
+        raw_thread = raw_thread or resume_id
+        resume_id = ""
 
     session_id = resume_id or str(uuid.uuid4())
     thread_id = safe_segment(raw_thread or session_id)
 
-    # One working directory per project and agent: Claude Code keys its
-    # session store and auto-memory on the cwd, so every thread of the
-    # agent resumes from here, and two agents of one project never share
-    # (or overwrite) each other's CLAUDE.md.
+    # One working directory per project and agent: a harness resumes a
+    # session from the directory it started in (Claude Code keys its
+    # session store and auto-memory on it), and two agents of one project
+    # never share (or overwrite) each other's instructions.
     agent = (inputs.get("agent") or "").strip()
     folder = f"{login}-{slug}" + (f"-{agent}" if agent else "")
     workdir = os.path.join(app_dir(), "chat", safe_segment(folder))
     os.makedirs(workdir, exist_ok=True)
-    log(f"[chat] {ref} thread {thread_id} ({'resume ' + resume_id if resume_id else 'new session ' + session_id})")
+    log(
+        f"[chat] {ref} thread {thread_id} on {harness.NAME} "
+        f"({'resume ' + resume_id if resume_id else 'new session ' + session_id})"
+    )
 
     context_started = time.monotonic()
     project = load_project(dt, login, slug)
@@ -1254,66 +1081,13 @@ def main():
         fail(f"{key_env} is not set in the runner's environment, so this agent has no key to act with.")
     mcp_key = agent_key or dt.key
     mcp_as = "the project agent whose key this runner holds" if agent_key else f"the user {project['viewer']}"
-    imported, listed = write_claude_md(workdir, ref, project, synced, mcp_as, system, mem_prefix, memory)
-    log(f"[context] CLAUDE.md imports {len(imported)} file(s)" + (f", lists {len(listed)} over budget" if listed else ""))
-
-    # The MCP config carries the key, so it lives outside the working
-    # directory (Read cannot reach it) and only for this turn.
-    secret_dir = tempfile.mkdtemp(prefix="claude-chat-")
-    mcp_path = os.path.join(secret_dir, "mcp.json")
-    fd = os.open(mcp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(
-            {
-                "mcpServers": {
-                    MCP_SERVER: {
-                        "type": "http",
-                        "url": f"{dt.url}/api/mcp/{login}/{slug}",
-                        "headers": {"datatorch-api-key": mcp_key},
-                    }
-                }
-            },
-            f,
-        )
-
-    cmd = [
-        find_claude(),
-        "-p",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        # The governance: only these built-ins exist in the session at
-        # all (no Bash; Write and Edit only with a notebook, and then
-        # only inside memory/, since in -p mode a tool call no rule allows
-        # is refused), only this MCP server is loaded, and the runner
-        # user's own settings (allow rules, hooks) are ignored.
-        "--tools",
-        MEMORY_TOOLS if mem_prefix else BUILTIN_TOOLS,
-        "--allowedTools",
-        f"WebFetch,WebSearch,mcp__{MCP_SERVER}"
-        + (f",Write({MEMORY_LOCAL_DIR}/**),Edit({MEMORY_LOCAL_DIR}/**)" if mem_prefix else ""),
-        "--strict-mcp-config",
-        "--mcp-config",
-        mcp_path,
-        "--setting-sources",
-        "project",
-    ]
-    if mem_prefix:
-        cmd += ["--disallowedTools", "Write(context/**),Edit(context/**),Write(CLAUDE.md),Edit(CLAUDE.md)"]
-    base_cmd = list(cmd)
-    cmd += ["--resume", resume_id] if resume_id else ["--session-id", session_id]
-    if max_turns > 0:
-        cmd += ["--max-turns", str(max_turns)]
-    cmd += ["--model", model]
-
-    before_path = find_transcript(session_id) if resume_id else None
-    before_lines = count_lines(before_path)
-    if resume_id and not before_path:
-        fail(
-            f"No transcript for session {resume_id} on this runner; the thread "
-            "was started on another machine or its session was deleted. Start "
-            "a new thread (empty session_id)."
-        )
+    instructions, imported, listed = build_instructions(
+        harness, workdir, ref, project, synced, mcp_as, system, mem_prefix, memory
+    )
+    log(
+        f"[context] the instructions pull in {len(imported)} file(s)"
+        + (f", list {len(listed)} over budget" if listed else "")
+    )
 
     if replaced:
         recap = thread_recap(dt, (inputs.get("thread_id") or "").strip(), message)
@@ -1321,66 +1095,65 @@ def main():
             log(f"[session] the fresh session starts with the thread's last {len(recap)} message(s)")
         message = fresh_message(replaced, recap, message)
 
-    env = child_environment(os.environ)
+    turn = Turn(
+        workdir=workdir,
+        message=message,
+        resume_id=resume_id,
+        session_id=session_id,
+        model=model,
+        max_turns=max_turns,
+        instructions=instructions,
+        mcp_url=f"{dt.url}/api/mcp/{login}/{slug}",
+        mcp_key=mcp_key,
+        notebook=bool(mem_prefix),
+        reasoning_effort=(inputs.get("reasoning_effort") or "").strip(),
+    )
     started = time.time()
-    try:
-        log(f"[startup] action_to_cli_ms={elapsed_ms(action_started)}")
-        result_event, stderr_tail = run_claude(cmd, message, workdir, env)
-        reply, is_error = read_result(result_event, stderr_tail)
-        if resume_id and is_error and context_overflow(reply, stderr_tail):
-            # The thread's session has filled its context window: nothing
-            # more fits, so every later turn would fail the same way. Start
-            # a fresh session for the thread (the record under chat/ and the
-            # notebook carry forward; the model's working memory of the
-            # thread does not) and answer this message in it. The new
-            # session_id goes out as usual, so the thread resumes it next.
-            log(f"[session] {resume_id} is full ({reply[:80]!r}); starting a fresh session for this thread")
-            session_id = str(uuid.uuid4())
-            resume_id = ""
-            before_path, before_lines = None, 0
-            cmd = base_cmd + ["--session-id", session_id]
-            if max_turns > 0:
-                cmd += ["--max-turns", str(max_turns)]
-            cmd += ["--model", model]
-            message = (
+    log(f"[startup] action_to_cli_ms={elapsed_ms(action_started)}")
+    result = harness.run_turn(turn)
+    if resume_id and result.is_error and result.overflow:
+        # The thread's session has filled its context window: nothing
+        # more fits, so every later turn would fail the same way. Start
+        # a fresh session for the thread (the record under chat/ and the
+        # notebook carry forward; the model's working memory of the
+        # thread does not) and answer this message in it. The new
+        # session_id goes out as usual, so the thread resumes it next.
+        log(f"[session] {resume_id} is full ({result.reply[:80]!r}); starting a fresh session for this thread")
+        turn = replace(
+            turn,
+            resume_id="",
+            session_id=str(uuid.uuid4()),
+            message=(
                 "(Note from the chat runner: the previous session of this thread filled its "
                 "context window and was closed; this is a fresh session. The thread's record is "
                 "under chat/ in the project and your notebook is in memory/. Say so in one line, "
                 "then answer.)\n\n" + message
-            )
-            result_event, stderr_tail = run_claude(cmd, message, workdir, env)
-            reply, is_error = read_result(result_event, stderr_tail)
-    finally:
-        shutil.rmtree(secret_dir, ignore_errors=True)
+            ),
+        )
+        result = harness.run_turn(turn)
 
-    session_id = result_event.get("session_id") or session_id
-    usage = result_event.get("usage") or {}
+    reply, is_error, session_id = result.reply, result.is_error, result.session_id
     log(
-        f"[result] {result_event.get('subtype')} in {time.time() - started:.0f}s, "
-        f"{result_event.get('num_turns')} turn(s), {usage_line(usage)}"
+        f"[result] {result.outcome} in {time.time() - started:.0f}s, "
+        f"{result.steps} turn(s), {usage_line(result.usage)}"
     )
 
-    # The record: this turn's slice of the session transcript.
+    # The record: this turn's part of the session.
     transcript_path = ""
-    after_path = find_transcript(session_id)
-    if after_path:
-        with open(after_path, "rb") as f:
-            lines = f.readlines()
-        same_file = before_path and os.path.samefile(before_path, after_path)
-        turn_lines = lines[before_lines:] if same_file else lines
+    if result.transcript is not None:
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         name = f"{stamp}-{session_id[:8]}.jsonl"
         folder = f"chat/{thread_id}"
         try:
             if not project["link"]:
                 raise RuntimeError("the project has no storage")
-            dt.upload(project["link"], folder, name, b"".join(turn_lines), "text/plain")
+            dt.upload(project["link"], folder, name, result.transcript, "text/plain")
             transcript_path = f"{folder}/{name}"
-            log(f"[record] uploaded {len(turn_lines)} transcript line(s) to {transcript_path}")
+            log(f"[record] uploaded {result.transcript_lines} transcript line(s) to {transcript_path}")
         except Exception as ex:
             log(f"[record] transcript upload failed: {ex}")
     else:
-        log(f"[record] transcript for session {session_id} not found under {claude_config_dir()}")
+        log(f"[record] transcript for session {session_id} not found under {harness.session_store()}")
 
     # The notebook: what the agent wrote goes back to the project.
     memory_changes = ""
@@ -1404,14 +1177,14 @@ def main():
         memory_changes = ", ".join(parts)
 
     output("reply", reply)
-    output("session_id", session_id)
+    output("session_id", public_session(harness, session_id))
     output("transcript_path", transcript_path)
     output("memory_changes", memory_changes)
 
     if is_error:
         # Downstream steps skip and the run shows FAILED, but session_id is
         # already reported so the thread can still be resumed.
-        fail(f"Agent finished with an error result: {reply[:500] or stderr_tail}")
+        fail(f"Agent finished with an error result: {reply[:500] or result.stderr_tail}")
 
 
 if __name__ == "__main__":

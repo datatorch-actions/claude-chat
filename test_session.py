@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 
+import harness_claude
 import main
 
 
@@ -48,7 +49,7 @@ class SessionState(unittest.TestCase):
             [("2026-11-12T23:43:00.000Z", 500000, 1000), ("2026-11-12T23:47:21.382Z", 588630, 1135)]
         )
         self.addCleanup(os.remove, path)
-        tokens, idle = main.session_state(path, now=at("2026-11-13T03:12:21"))
+        tokens, idle = harness_claude.session_state(path, now=at("2026-11-13T03:12:21"))
         self.assertEqual(tokens, 588630 + 1135 + 2)
         self.assertAlmostEqual(idle, 205.0, places=1)
 
@@ -68,15 +69,15 @@ class SessionState(unittest.TestCase):
                 + "\n"
             )
             f.write('{"usage" broken\n')
-        tokens, _ = main.session_state(path, now=at("2026-11-12T10:10:00"))
+        tokens, _ = harness_claude.session_state(path, now=at("2026-11-12T10:10:00"))
         self.assertEqual(tokens, 90002)
 
     def test_no_step_or_no_file_reads_as_nothing_to_replace(self):
         fd, path = tempfile.mkstemp(suffix=".jsonl")
         os.close(fd)
         self.addCleanup(os.remove, path)
-        self.assertEqual(main.session_state(path), (0, 0.0))
-        self.assertEqual(main.session_state(path + ".missing"), (0, 0.0))
+        self.assertEqual(harness_claude.session_state(path), (0, 0.0))
+        self.assertEqual(harness_claude.session_state(path + ".missing"), (0, 0.0))
         self.assertEqual(main.replace_reason(0, 0.0, 250000, 120000), "")
 
 

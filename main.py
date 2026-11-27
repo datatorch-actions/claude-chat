@@ -484,7 +484,12 @@ def push_memory(dt: DataTorch, login: str, slug: str, key: str, prefix: str, bef
     MCP door honours an agent key and it has no delete. Only paths under
     the notebook prefix are ever touched. Returns counts and the lines
     logged."""
-    was = {s["rel"]: s for s in before}
+    # local_memory skips dotfiles and hidden directories. They are outside
+    # write-back scope, so their absence from its scan cannot mean deletion.
+    was = {
+        row["rel"]: row for row in before
+        if not any(part.startswith(".") for part in row["rel"].split("/"))
+    }
     now = local_memory(workdir)
     written, deleted, refused = [], [], []
     for rel, state in sorted(now.items()):

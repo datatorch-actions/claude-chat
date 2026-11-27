@@ -87,6 +87,21 @@ class MirrorSyncTest(unittest.TestCase):
         self.sync("a", "b")
         self.assertEqual((self.root / "context/b.md").read_bytes(), b"new b")
 
+    def test_notebook_deletes_only_visible_notes_removed_during_turn(self):
+        names = [".notes.md", ".archive/note.md", "visible.md"]
+        rows = [{"rel": name, "id": name, "linkId": "link"} for name in names]
+        self.contents.update({name: b"note" for name in names})
+        before = main.sync_folder(self.dt, rows, str(self.root / "memory"))
+
+        def push():
+            return main.push_memory(self.dt, "owner", "project", "key", "memory/bot/", before, str(self.root))
+
+        self.assertEqual(push(), {"written": [], "deleted": [], "refused": []})
+        self.dt.gql.assert_not_called()
+        (self.root / "memory/visible.md").unlink()
+        self.assertEqual(push()["deleted"], ["memory/bot/visible.md"])
+        self.assertEqual(self.dt.gql.call_args.args[1], {"ids": ["visible.md"]})
+
     def test_old_server_falls_back_once_per_turn(self):
         dt = object.__new__(main.DataTorch)
         dt.gql = Mock(side_effect=RuntimeError('Cannot query field "storageFileVersions" on type "Query".'))

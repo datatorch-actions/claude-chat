@@ -2,7 +2,7 @@ import hashlib
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import main
 
@@ -92,9 +92,12 @@ class MirrorSyncTest(unittest.TestCase):
         rows = [{"rel": name, "id": name, "linkId": "link"} for name in names]
         self.contents.update({name: b"note" for name in names})
         before = main.sync_folder(self.dt, rows, str(self.root / "memory"))
+        # push_memory reads the project again before it writes or deletes.
+        nodes = [{"path": "memory/bot/" + name, "id": name, "linkId": "link"} for name in names]
 
         def push():
-            return main.push_memory(self.dt, "owner", "project", "key", "memory/bot/", before, str(self.root))
+            with patch.object(main, "list_files", return_value=nodes):
+                return main.push_memory(self.dt, "owner", "project", "link", "key", "memory/bot/", before, str(self.root))
 
         self.assertEqual(push(), {"written": [], "deleted": [], "refused": []})
         self.dt.gql.assert_not_called()

@@ -154,6 +154,31 @@ class DataTorch:
     def download(self, file_id: str) -> bytes:
         return self.request(f"/api/file/v1/{file_id}/", timeout=60)
 
+    def storage_versions(self, rows: list) -> dict:
+        if not rows or getattr(self, "_legacy_version_api", False):
+            return {}
+        try:
+            data = self.gql(
+                "query ($link: ID!, $ids: [ID!]!) { "
+                "storageFileVersions(linkId: $link, ids: $ids) { id version } }",
+                {"link": rows[0]["linkId"], "ids": [r["id"] for r in rows]},
+            )
+        except (RuntimeError, urllib.error.HTTPError) as ex:
+            message = str(ex)
+            if isinstance(ex, urllib.error.HTTPError):
+                if ex.code != 400:
+                    raise
+                message = ex.read().decode("utf-8", "replace")
+                try:
+                    message = json.loads(message)["errors"][0]["message"]
+                except (ValueError, KeyError, TypeError, IndexError):
+                    raise RuntimeError("Invalid version lookup response") from ex
+            if 'Cannot query field "storageFileVersions"' not in message:
+                raise
+            self._legacy_version_api = True
+            return {}
+        return {r["id"]: r["version"] for r in data["storageFileVersions"]}
+
     def upload(self, link_id: str, folder: str, name: str, content: bytes, mime: str):
         boundary = uuid.uuid4().hex
         body = b"".join(
@@ -327,32 +352,82 @@ def context_rows(project: dict) -> list:
     )
 
 
+def atomic_write(path: str, content: bytes, staging: str):
+    temporary = tempfile.NamedTemporaryFile(dir=staging, delete=False)
+    try:
+        with temporary:
+            temporary.write(content)
+        os.replace(temporary.name, path)
+    finally:
+        if os.path.exists(temporary.name):
+            os.unlink(temporary.name)
+
+
 def sync_folder(dt: DataTorch, rows: list, target: str) -> list:
-    """Mirror the rows into `target`; returns the synced files with their
-    sizes, ids and digests. Files gone from the server leave the mirror."""
+    """Check live versions, reusing only verified local bytes. The index
+    lives outside the mirror so it is never imported or pushed as memory."""
     os.makedirs(target, exist_ok=True)
-    synced = []
-    for row in rows:
-        content = dt.download(row["id"])
-        path = os.path.join(target, *row["rel"].split("/"))
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "wb") as f:
-            f.write(content)
-        synced.append(
-            {
-                "rel": row["rel"],
-                "bytes": len(content),
-                "id": row["id"],
-                "sha": hashlib.sha256(content).hexdigest(),
-                "md5": hashlib.md5(content).hexdigest(),
-            }
-        )
+    staging = os.path.dirname(target)
+    index_path = os.path.join(staging, "." + os.path.basename(target) + "-versions.json")
+    try:
+        with open(index_path, encoding="utf-8") as f:
+            index = json.load(f)
+        if not isinstance(index, dict):
+            index = {}
+    except (OSError, ValueError):
+        index = {}
+    try:
+        versions = dt.storage_versions(rows)
+    except (OSError, RuntimeError, ValueError) as ex:
+        log(f"[sync] version lookup failed ({ex}); checking files by download")
+        versions = {}
+    synced, next_index = [], {}
+    downloaded = 0
+    # A failed download leaves the previous mirror usable by the caller.
+    replacements = []
+    with tempfile.TemporaryDirectory(dir=staging) as pending:
+        for row in rows:
+            path = os.path.join(target, *row["rel"].split("/"))
+            version = versions.get(row["id"])
+            previous = index.get(row["id"])
+            content = None
+            sha = None
+            if version and isinstance(previous, list) and len(previous) == 2 and previous[0] == version:
+                try:
+                    with open(path, "rb") as f:
+                        local = f.read()
+                    if hashlib.sha256(local).hexdigest() == previous[1]:
+                        content = local
+                        sha = previous[1]
+                except FileNotFoundError:
+                    pass
+            if content is None:
+                content = dt.download(row["id"])
+                staged_path = os.path.join(pending, str(downloaded))
+                with open(staged_path, "wb") as f:
+                    f.write(content)
+                replacements.append((staged_path, path))
+                downloaded += 1
+            digest = hashlib.md5(content).hexdigest()
+            sha = sha or hashlib.sha256(content).hexdigest()
+            if version and (not version.startswith("md5:") or version == "md5:" + digest):
+                next_index[row["id"]] = [version, sha]
+            synced.append({"rel": row["rel"], "bytes": len(content), "id": row["id"], "sha": sha, "md5": digest})
+        for staged_path, path in replacements:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            os.replace(staged_path, path)
     keep = {os.path.join(target, *s["rel"].split("/")) for s in synced}
     for root, _, files in os.walk(target):
         for name in files:
             path = os.path.join(root, name)
             if path not in keep:
                 os.remove(path)
+    try:
+        if next_index != index:
+            atomic_write(index_path, json.dumps(next_index).encode(), staging)
+    except OSError as ex:
+        log(f"[sync] could not save version index ({ex})")
+    log(f"[sync] {os.path.basename(target)}: {downloaded} downloaded, {len(rows) - downloaded} reused")
     return synced
 
 

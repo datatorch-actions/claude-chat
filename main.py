@@ -383,6 +383,7 @@ def sync_folder(dt: DataTorch, rows: list, target: str) -> list:
         versions = {}
     synced, next_index = [], {}
     downloaded = 0
+    downloaded_bytes = 0
     # A failed download leaves the previous mirror usable by the caller.
     replacements = []
     with tempfile.TemporaryDirectory(dir=staging) as pending:
@@ -408,6 +409,7 @@ def sync_folder(dt: DataTorch, rows: list, target: str) -> list:
                     f.write(content)
                 replacements.append((staged_path, path))
                 downloaded += 1
+                downloaded_bytes += len(content)
             digest = hashlib.md5(content).hexdigest()
             sha = sha or hashlib.sha256(content).hexdigest()
             if version and (not version.startswith("md5:") or version == "md5:" + digest):
@@ -427,7 +429,7 @@ def sync_folder(dt: DataTorch, rows: list, target: str) -> list:
             atomic_write(index_path, json.dumps(next_index).encode(), staging)
     except OSError as ex:
         log(f"[sync] could not save version index ({ex})")
-    log(f"[sync] {os.path.basename(target)}: {downloaded} downloaded, {len(rows) - downloaded} reused")
+    log(f"[sync] {os.path.basename(target)}: {downloaded} downloaded, {len(rows) - downloaded} reused, {downloaded_bytes} bytes downloaded")
     return synced
 
 
@@ -745,6 +747,8 @@ def child_environment(parent: dict) -> dict:
 def run_claude(cmd: list, message: str, workdir: str, env: dict):
     """Run one turn, streaming events to the log. Returns (result, stderr)."""
     result_event = None
+    first_assistant = True
+    launched = time.monotonic()
     proc = subprocess.Popen(
         cmd,
         cwd=workdir,
@@ -777,6 +781,9 @@ def run_claude(cmd: list, message: str, workdir: str, env: dict):
             tools = ", ".join(event.get("tools") or [])
             log(f"[init] model {event.get('model')}; mcp {servers or 'none'}; tools {tools}")
         elif etype == "assistant":
+            if first_assistant:
+                first_assistant = False
+                log(f"[startup] cli_to_first_assistant_ms={elapsed_ms(launched)} first_assistant_unix_ms={time.time_ns() // 1_000_000}")
             for block in (event.get("message") or {}).get("content") or []:
                 if block.get("type") == "text" and block.get("text", "").strip():
                     log(f"[agent] {block['text'].strip()[:400]}")
@@ -792,7 +799,12 @@ def run_claude(cmd: list, message: str, workdir: str, env: dict):
     return result_event, proc.stderr.read()[-2000:]
 
 
+def elapsed_ms(started: float) -> int:
+    return round((time.monotonic() - started) * 1000)
+
+
 def main():
+    action_started = time.monotonic()
     inputs = json.loads(sys.argv[-1])
 
     message = inputs.get("message") or ""
@@ -825,6 +837,7 @@ def main():
     os.makedirs(workdir, exist_ok=True)
     log(f"[chat] {ref} thread {thread_id} ({'resume ' + resume_id if resume_id else 'new session ' + session_id})")
 
+    context_started = time.monotonic()
     project = load_project(dt, login, slug)
     try:
         synced = sync_context(dt, project, workdir)
@@ -833,12 +846,15 @@ def main():
         synced = local_context(workdir)
         log(f"[context] sync failed ({ex}); using the {len(synced)} file(s) from the last sync")
 
+    log(f"[startup] context_sync_ms={elapsed_ms(context_started)}")
+
     # The notebook: mirrored before the turn, pushed back after it. A
     # failed mirror means no notebook this turn (and no push, so a stale
     # mirror can never overwrite the project's copy).
     mem_prefix = memory_prefix(inputs.get("memory"), agent)
     memory, memory_ok = [], False
     if mem_prefix and project["link"]:
+        memory_started = time.monotonic()
         try:
             memory = sync_memory(dt, login, slug, project["link"], mem_prefix, workdir)
             memory_ok = True
@@ -849,6 +865,8 @@ def main():
         except Exception as ex:
             log(f"[memory] mirror failed ({ex}); no notebook this turn")
             mem_prefix = None
+        finally:
+            log(f"[startup] notebook_sync_ms={elapsed_ms(memory_started)}")
     elif mem_prefix:
         log("[memory] the project has no storage; no notebook this turn")
         mem_prefix = None
@@ -928,6 +946,7 @@ def main():
     env = child_environment(os.environ)
     started = time.time()
     try:
+        log(f"[startup] action_to_cli_ms={elapsed_ms(action_started)}")
         result_event, stderr_tail = run_claude(cmd, message, workdir, env)
     finally:
         shutil.rmtree(secret_dir, ignore_errors=True)
